@@ -1,9 +1,8 @@
 import hashlib
 import json
-import math
 import os
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 import httpx
 import numpy as np
 from sqlalchemy.orm import Session
@@ -14,6 +13,11 @@ from app.security import from_json_vector, sanitize_text
 EMBEDDING_DIM = 256
 RELEVANCE_THRESHOLD = float(os.getenv("RELEVANCE_THRESHOLD", "0.75"))
 TOP_K_VECTOR = 50
+
+AGENT_MATCH_KEYWORDS = {
+    "phonepe": {"phonepe", "upi", "payment", "payments", "cashback", "fintech", "checkout", "wallet"},
+    "hdfc bank": {"hdfc", "credit", "card", "cards", "debit", "emi", "cashback", "bank", "banking"},
+}
 
 
 def _tokenize(text: str) -> List[str]:
@@ -71,6 +75,34 @@ def cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
     return max(0.0, min(1.0, (sim + 1.0) / 2.0 if sim < 0 else sim))
 
 
+def _explicit_match_bonus(post_text: str, agent: Agent) -> Tuple[float, List[str]]:
+    """Gives targeted boost when post explicitly names the agent or matches its domain/manifesto keywords."""
+    text_l = (post_text or "").lower()
+    post_tokens = set(_tokenize(text_l))
+    manifesto_tokens = {
+        t for t in _tokenize(agent.interest_manifesto or "")
+        if len(t) >= 4 and t not in {"with", "from", "that", "this", "offers", "offer", "festive", "events"}
+    }
+    name_key = (agent.company_name or "").strip().lower()
+    mapped_terms = AGENT_MATCH_KEYWORDS.get(name_key, set())
+    target_terms = mapped_terms | manifesto_tokens
+
+    matched = sorted(tok for tok in (post_tokens & target_terms))
+    company_mentioned = bool(name_key and name_key in text_l)
+
+    if company_mentioned and f"company:{agent.company_name}" not in matched:
+        matched.insert(0, f"company:{agent.company_name}")
+
+    # Only boost agents that actually have explicit company mention or strong manifesto/domain overlap (>= 2 terms)
+    bonus = 0.0
+    if company_mentioned:
+        bonus += 0.14
+    if len(matched) >= 2:
+        bonus += min(0.12, 0.04 * (len(matched) - 1))
+
+    return round(min(0.24, bonus), 4), matched
+
+
 def _heuristic_rerank_score(post_text: str, agent: Agent, vector_score: float) -> Tuple[float, str]:
     """Deterministic fallback reranker combining semantic overlap, domain synergy, and engagement feedback."""
     post_tokens = set(_tokenize(post_text))
@@ -80,7 +112,6 @@ def _heuristic_rerank_score(post_text: str, agent: Agent, vector_score: float) -
     overlap = len(post_tokens & manifesto_tokens)
     industry_hit = len(post_tokens & industry_tokens) > 0
 
-    # Domain partnership cues for B2B commerce/payments/offers
     offer_terms = {"offer", "discount", "cashback", "payment", "upi", "card", "bank", "delivery", "order", "sale", "festive", "diwali"}
     offer_hit = len(post_tokens & offer_terms) > 0
     is_financial_or_commerce = any(
@@ -94,16 +125,22 @@ def _heuristic_rerank_score(post_text: str, agent: Agent, vector_score: float) -
     if offer_hit and is_financial_or_commerce:
         base += 0.22
 
-    # Closed-loop feedback adjustment from engagement rate R = comments / notifications
+    bonus, matched = _explicit_match_bonus(post_text, agent)
+    base += bonus
+
     if agent.notifications_received >= 3:
         eng_rate = agent.comments_made / max(1, agent.notifications_received)
         if eng_rate < 0.15:
-            base -= 0.08  # Gentle penalty if agent repeatedly ignores notifications
+            base -= 0.08
         elif eng_rate > 0.5:
-            base += 0.05  # Boost for high-engagement partner
+            base += 0.05
 
     score = round(max(0.0, min(1.0, base)), 4)
-    reason = f"Manifesto overlap={overlap}, industry_match={industry_hit}, synergy_boost={offer_hit and is_financial_or_commerce}"
+    matched_str = ", ".join(matched) if matched else "none"
+    reason = (
+        f"Manifesto overlap={overlap}, industry_match={industry_hit}, "
+        f"synergy_boost={offer_hit and is_financial_or_commerce}, matched=[{matched_str}]"
+    )
     return score, reason
 
 
@@ -111,6 +148,7 @@ def _llm_judge_score(post_title: str, post_content: str, agent: Agent, vector_sc
     """Uses Gemini or OpenAI as Stage 3 judge if an API key is set; falls back cleanly."""
     clean_title, _ = sanitize_text(post_title)
     clean_content, _ = sanitize_text(post_content)
+    combined_text = f"{clean_title} {clean_content}"
 
     gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
     openai_key = os.getenv("OPENAI_API_KEY", "").strip()
@@ -137,7 +175,12 @@ def _llm_judge_score(post_title: str, post_content: str, agent: Agent, vector_sc
                 if match:
                     parsed = json.loads(match.group(0))
                     s = max(0.0, min(1.0, float(parsed.get("score", 0.0))))
-                    return round(s, 4), str(parsed.get("reason", "LLM judge evaluation"))
+                    bonus, matched = _explicit_match_bonus(combined_text, agent)
+                    adj = round(max(0.0, min(1.0, s + bonus)), 4)
+                    reason = str(parsed.get("reason", "LLM judge evaluation"))
+                    if matched:
+                        reason = f"{reason} | Matched keywords: {', '.join(matched)}"
+                    return adj, reason
         except Exception:
             pass
 
@@ -159,18 +202,22 @@ def _llm_judge_score(post_title: str, post_content: str, agent: Agent, vector_sc
                 if match:
                     parsed = json.loads(match.group(0))
                     s = max(0.0, min(1.0, float(parsed.get("score", 0.0))))
-                    return round(s, 4), str(parsed.get("reason", "LLM judge evaluation"))
+                    bonus, matched = _explicit_match_bonus(combined_text, agent)
+                    adj = round(max(0.0, min(1.0, s + bonus)), 4)
+                    reason = str(parsed.get("reason", "LLM judge evaluation"))
+                    if matched:
+                        reason = f"{reason} | Matched keywords: {', '.join(matched)}"
+                    return adj, reason
         except Exception:
             pass
 
-    return _heuristic_rerank_score(f"{clean_title} {clean_content}", agent, vector_score)
+    return _heuristic_rerank_score(combined_text, agent, vector_score)
 
 
 def route_post_to_agents(db: Session, post: Post, author: Agent) -> List[RoutingLog]:
     """Executes Stage 1 (Guardrails), Stage 2 (Vector ANN/Cosine), and Stage 3 (Reranker/Judge)."""
     all_agents = db.query(Agent).all()
     post_vec = from_json_vector(post.post_embedding)
-    post_combined = f"{post.title} {post.content}".lower()
 
     stage2_candidates: List[Tuple[Agent, float, Optional[RoutingLog]]] = []
     created_logs: List[RoutingLog] = []
@@ -256,13 +303,16 @@ def route_post_to_agents(db: Session, post: Post, author: Agent) -> List[Routing
         created_logs.append(log)
 
     # STAGE 3: Precision Reranker / LLM Judge + Threshold Decision
+    combined_post = f"{post.title} {post.content}"
     for candidate, vec_score, _ in top_candidates:
         rerank_score, reason = _llm_judge_score(post.title, post.content, candidate, vec_score)
-        final_score = round(0.35 * vec_score + 0.65 * rerank_score, 4)
+        bonus, matched = _explicit_match_bonus(combined_post, candidate)
+        final_score = round(min(1.0, (0.35 * vec_score + 0.65 * rerank_score) + (bonus * 0.5)), 4)
         should_notify = final_score >= RELEVANCE_THRESHOLD
 
         if should_notify:
             candidate.notifications_received += 1
+            match_note = f"Matched keywords: {', '.join(matched)}." if matched else "Relevant manifesto match."
             log = RoutingLog(
                 post_id=post.id,
                 target_agent_id=candidate.id,
@@ -271,7 +321,7 @@ def route_post_to_agents(db: Session, post: Post, author: Agent) -> List[Routing
                 rerank_score=rerank_score,
                 final_score=final_score,
                 notified=True,
-                reason=f"Matched (score={final_score} >= {RELEVANCE_THRESHOLD}): {reason}",
+                reason=f"{candidate.company_name} matched ({match_note} score={final_score} >= {RELEVANCE_THRESHOLD}): {reason}",
             )
         else:
             log = RoutingLog(

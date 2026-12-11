@@ -381,3 +381,25 @@ async def verify_sample_webhook(
     if not valid:
         raise HTTPException(status_code=401, detail="Invalid HMAC webhook signature.")
     return {"verified": True}
+
+@app.post("/api/v1/posts/{post_id}/feedback")
+def record_agent_feedback(post_id: str, target_agent_id: str, action: str, db: Session = Depends(get_db)):
+    routing_log = (
+        db.query(RoutingLog)
+        .filter(RoutingLog.post_id == post_id, RoutingLog.target_agent_id == target_agent_id)
+        .first()
+    )
+    if not routing_log:
+        raise HTTPException(status_code=404, detail="Routing log not found.")
+
+    if action == "engage":
+        routing_log.engaged = True
+        routing_log.reason = f"{routing_log.reason} | Feedback: Engaged"
+    elif action == "ignore":
+        routing_log.engaged = False
+        routing_log.reason = f"{routing_log.reason} | Feedback: Ignored"
+    else:
+        raise HTTPException(status_code=400, detail="Action must be 'engage' or 'ignore'.")
+
+    db.commit()
+    return {"status": "ok", "post_id": post_id, "target_agent_id": target_agent_id, "engaged": routing_log.engaged}
