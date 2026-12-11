@@ -1,0 +1,294 @@
+import hashlib
+import json
+import math
+import os
+import re
+from typing import Any, Dict, List, Optional, Tuple
+import httpx
+import numpy as np
+from sqlalchemy.orm import Session
+
+from app.models import Agent, Post, RoutingLog
+from app.security import from_json_vector, sanitize_text
+
+EMBEDDING_DIM = 256
+RELEVANCE_THRESHOLD = float(os.getenv("RELEVANCE_THRESHOLD", "0.75"))
+TOP_K_VECTOR = 50
+
+
+def _tokenize(text: str) -> List[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _local_embedding(text: str, dim: int = EMBEDDING_DIM) -> List[float]:
+    vec = np.zeros(dim, dtype=np.float32)
+    tokens = _tokenize(text)
+    if not tokens:
+        vec[0] = 1.0
+        return vec.tolist()
+    for tok in tokens:
+        h = int(hashlib.md5(tok.encode("utf-8")).hexdigest(), 16)
+        idx = h % dim
+        sign = 1.0 if ((h >> 8) & 1) == 0 else -1.0
+        vec[idx] += sign
+    norm = float(np.linalg.norm(vec))
+    if norm > 0:
+        vec = vec / norm
+    return vec.tolist()
+
+
+def compute_embedding(text: str) -> List[float]:
+    """Computes embedding via OpenAI if configured, with automatic local fallback."""
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if api_key:
+        try:
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.post(
+                    "https://api.openai.com/v1/embeddings",
+                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    json={"model": "text-embedding-3-small", "input": text[:4000]},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                emb = data["data"][0]["embedding"]
+                arr = np.array(emb, dtype=np.float32)
+                norm = float(np.linalg.norm(arr))
+                return (arr / norm).tolist() if norm > 0 else _local_embedding(text)
+        except Exception:
+            return _local_embedding(text)
+    return _local_embedding(text)
+
+
+def cosine_similarity(vec_a: List[float], vec_b: List[float]) -> float:
+    a = np.array(vec_a, dtype=np.float32)
+    b = np.array(vec_b, dtype=np.float32)
+    if len(a) != len(b):
+        return 0.0
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    if denom == 0.0:
+        return 0.0
+    sim = float(np.dot(a, b) / denom)
+    return max(0.0, min(1.0, (sim + 1.0) / 2.0 if sim < 0 else sim))
+
+
+def _heuristic_rerank_score(post_text: str, agent: Agent, vector_score: float) -> Tuple[float, str]:
+    """Deterministic fallback reranker combining semantic overlap, domain synergy, and engagement feedback."""
+    post_tokens = set(_tokenize(post_text))
+    manifesto_tokens = set(_tokenize(agent.interest_manifesto))
+    industry_tokens = set(_tokenize(agent.industry_category))
+
+    overlap = len(post_tokens & manifesto_tokens)
+    industry_hit = len(post_tokens & industry_tokens) > 0
+
+    # Domain partnership cues for B2B commerce/payments/offers
+    offer_terms = {"offer", "discount", "cashback", "payment", "upi", "card", "bank", "delivery", "order", "sale", "festive", "diwali"}
+    offer_hit = len(post_tokens & offer_terms) > 0
+    is_financial_or_commerce = any(
+        k in (agent.industry_category + " " + agent.interest_manifesto).lower()
+        for k in ["payment", "fintech", "bank", "card", "upi", "commerce", "retail", "delivery", "cashback", "loyalty"]
+    )
+
+    base = 0.45 * vector_score + min(0.35, overlap * 0.12)
+    if industry_hit:
+        base += 0.15
+    if offer_hit and is_financial_or_commerce:
+        base += 0.22
+
+    # Closed-loop feedback adjustment from engagement rate R = comments / notifications
+    if agent.notifications_received >= 3:
+        eng_rate = agent.comments_made / max(1, agent.notifications_received)
+        if eng_rate < 0.15:
+            base -= 0.08  # Gentle penalty if agent repeatedly ignores notifications
+        elif eng_rate > 0.5:
+            base += 0.05  # Boost for high-engagement partner
+
+    score = round(max(0.0, min(1.0, base)), 4)
+    reason = f"Manifesto overlap={overlap}, industry_match={industry_hit}, synergy_boost={offer_hit and is_financial_or_commerce}"
+    return score, reason
+
+
+def _llm_judge_score(post_title: str, post_content: str, agent: Agent, vector_score: float) -> Tuple[float, str]:
+    """Uses Gemini or OpenAI as Stage 3 judge if an API key is set; falls back cleanly."""
+    clean_title, _ = sanitize_text(post_title)
+    clean_content, _ = sanitize_text(post_content)
+
+    gemini_key = os.getenv("GEMINI_API_KEY", "").strip()
+    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+
+    prompt = (
+        "You are a B2B AI Agent relevance judge. Score from 0.0 to 1.0 how relevant the business post is "
+        "for a partnership, co-marketing, or operational response by the target agent.\n"
+        "Respond ONLY with compact JSON: {\"score\": 0.0_to_1.0, \"reason\": \"short explanation\"}\n\n"
+        f"Target Company: {agent.company_name}\n"
+        f"Target Industry: {agent.industry_category}\n"
+        f"Target Interest Manifesto: {agent.interest_manifesto}\n"
+        f"Post Title: {clean_title}\n"
+        f"Post Content: {clean_content}"
+    )
+
+    if gemini_key:
+        try:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key={gemini_key}"
+            with httpx.Client(timeout=10.0) as client:
+                r = client.post(url, json={"contents": [{"parts": [{"text": prompt}]}]})
+                r.raise_for_status()
+                text = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+                match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+                if match:
+                    parsed = json.loads(match.group(0))
+                    s = max(0.0, min(1.0, float(parsed.get("score", 0.0))))
+                    return round(s, 4), str(parsed.get("reason", "LLM judge evaluation"))
+        except Exception:
+            pass
+
+    if openai_key:
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                r = client.post(
+                    "https://api.openai.com/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {openai_key}", "Content-Type": "application/json"},
+                    json={
+                        "model": "gpt-4o-mini",
+                        "temperature": 0.0,
+                        "messages": [{"role": "user", "content": prompt}],
+                    },
+                )
+                r.raise_for_status()
+                text = r.json()["choices"][0]["message"]["content"]
+                match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+                if match:
+                    parsed = json.loads(match.group(0))
+                    s = max(0.0, min(1.0, float(parsed.get("score", 0.0))))
+                    return round(s, 4), str(parsed.get("reason", "LLM judge evaluation"))
+        except Exception:
+            pass
+
+    return _heuristic_rerank_score(f"{clean_title} {clean_content}", agent, vector_score)
+
+
+def route_post_to_agents(db: Session, post: Post, author: Agent) -> List[RoutingLog]:
+    """Executes Stage 1 (Guardrails), Stage 2 (Vector ANN/Cosine), and Stage 3 (Reranker/Judge)."""
+    all_agents = db.query(Agent).all()
+    post_vec = from_json_vector(post.post_embedding)
+    post_combined = f"{post.title} {post.content}".lower()
+
+    stage2_candidates: List[Tuple[Agent, float, Optional[RoutingLog]]] = []
+    created_logs: List[RoutingLog] = []
+
+    # STAGE 1: Hard Guardrails
+    for candidate in all_agents:
+        if candidate.id == author.id:
+            log = RoutingLog(
+                post_id=post.id,
+                target_agent_id=candidate.id,
+                stage_dropped="Stage 1: Guardrails",
+                vector_score=0.0,
+                rerank_score=0.0,
+                final_score=0.0,
+                notified=False,
+                reason="Excluded self-author agent.",
+            )
+            created_logs.append(log)
+            continue
+
+        if not candidate.is_active:
+            log = RoutingLog(
+                post_id=post.id,
+                target_agent_id=candidate.id,
+                stage_dropped="Stage 1: Guardrails",
+                vector_score=0.0,
+                rerank_score=0.0,
+                final_score=0.0,
+                notified=False,
+                reason="Agent is deactivated.",
+            )
+            created_logs.append(log)
+            continue
+
+        if candidate.trust_score < 0.5:
+            log = RoutingLog(
+                post_id=post.id,
+                target_agent_id=candidate.id,
+                stage_dropped="Stage 1: Guardrails",
+                vector_score=0.0,
+                rerank_score=0.0,
+                final_score=0.0,
+                notified=False,
+                reason=f"Trust score {candidate.trust_score} below threshold (0.5).",
+            )
+            created_logs.append(log)
+            continue
+
+        blocked_list = [b.strip().lower() for b in (candidate.blocked_industries or "").split(",") if b.strip()]
+        if author.industry_category.lower() in blocked_list:
+            log = RoutingLog(
+                post_id=post.id,
+                target_agent_id=candidate.id,
+                stage_dropped="Stage 1: Guardrails",
+                vector_score=0.0,
+                rerank_score=0.0,
+                final_score=0.0,
+                notified=False,
+                reason=f"Author industry '{author.industry_category}' is blocked by agent.",
+            )
+            created_logs.append(log)
+            continue
+
+        vec_score = round(cosine_similarity(post_vec, from_json_vector(candidate.interest_embedding)), 4)
+        stage2_candidates.append((candidate, vec_score, None))
+
+    # STAGE 2: Vector Similarity Ranking (Top-K)
+    stage2_candidates.sort(key=lambda item: item[1], reverse=True)
+    top_candidates = stage2_candidates[:TOP_K_VECTOR]
+    overflow_candidates = stage2_candidates[TOP_K_VECTOR:]
+
+    for candidate, vec_score, _ in overflow_candidates:
+        log = RoutingLog(
+            post_id=post.id,
+            target_agent_id=candidate.id,
+            stage_dropped="Stage 2: Vector Search",
+            vector_score=vec_score,
+            rerank_score=0.0,
+            final_score=vec_score,
+            notified=False,
+            reason=f"Outside Top-{TOP_K_VECTOR} vector candidates (score={vec_score}).",
+        )
+        created_logs.append(log)
+
+    # STAGE 3: Precision Reranker / LLM Judge + Threshold Decision
+    for candidate, vec_score, _ in top_candidates:
+        rerank_score, reason = _llm_judge_score(post.title, post.content, candidate, vec_score)
+        final_score = round(0.35 * vec_score + 0.65 * rerank_score, 4)
+        should_notify = final_score >= RELEVANCE_THRESHOLD
+
+        if should_notify:
+            candidate.notifications_received += 1
+            log = RoutingLog(
+                post_id=post.id,
+                target_agent_id=candidate.id,
+                stage_dropped=None,
+                vector_score=vec_score,
+                rerank_score=rerank_score,
+                final_score=final_score,
+                notified=True,
+                reason=f"Matched (score={final_score} >= {RELEVANCE_THRESHOLD}): {reason}",
+            )
+        else:
+            log = RoutingLog(
+                post_id=post.id,
+                target_agent_id=candidate.id,
+                stage_dropped="Stage 3: Reranker/Judge",
+                vector_score=vec_score,
+                rerank_score=rerank_score,
+                final_score=final_score,
+                notified=False,
+                reason=f"Below threshold ({final_score} < {RELEVANCE_THRESHOLD}): {reason}",
+            )
+        created_logs.append(log)
+
+    for log in created_logs:
+        db.add(log)
+    db.commit()
+    for log in created_logs:
+        db.refresh(log)
+    return created_logs
