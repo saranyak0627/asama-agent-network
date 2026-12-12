@@ -7,7 +7,7 @@ import httpx
 import numpy as np
 from sqlalchemy.orm import Session
 
-from app.models import Agent, Post, RoutingLog
+from app.models import Agent, Post, RoutingLog, Subscription
 from app.security import from_json_vector, sanitize_text
 
 EMBEDDING_DIM = 256
@@ -213,6 +213,50 @@ def _llm_judge_score(post_title: str, post_content: str, agent: Agent, vector_sc
 
     return _heuristic_rerank_score(combined_text, agent, vector_score)
 
+def _subscription_and_feedback_adjustment(
+    db: Session, candidate: Agent, post_text: str
+) -> Tuple[float, Optional[float], List[str]]:
+    notes: List[str] = []
+    text_l = (post_text or "").lower()
+    adj = 0.0
+    threshold_override: Optional[float] = None
+
+    subs = (
+        db.query(Subscription)
+        .filter(Subscription.agent_id == candidate.id, Subscription.is_active == True)
+        .all()
+    )
+    for sub in subs:
+        topic_hit = sub.topic_or_category.lower() in text_l
+        kw_list = [k.strip().lower() for k in (sub.keywords or "").split(",") if k.strip()]
+        kw_hits = [k for k in kw_list if k in text_l]
+        if topic_hit or kw_hits:
+            adj += 0.08 + min(0.08, 0.04 * len(kw_hits))
+            if sub.min_score_override is not None:
+                threshold_override = (
+                    sub.min_score_override
+                    if threshold_override is None
+                    else min(threshold_override, sub.min_score_override)
+                )
+            notes.append(f"sub:{sub.topic_or_category}({','.join(kw_hits) or 'topic'})")
+
+    notified_logs = (
+        db.query(RoutingLog)
+        .filter(RoutingLog.target_agent_id == candidate.id, RoutingLog.notified == True)
+        .all()
+    )
+    if len(notified_logs) >= 2:
+        engaged_total = sum(1 for r in notified_logs if r.engaged)
+        fb_rate = engaged_total / len(notified_logs)
+        if fb_rate >= 0.6:
+            adj += 0.05
+            notes.append(f"feedback_boost({engaged_total}/{len(notified_logs)} engaged)")
+        elif fb_rate < 0.25:
+            adj -= 0.06
+            notes.append(f"feedback_penalty({engaged_total}/{len(notified_logs)} engaged)")
+
+    return round(max(-0.1, min(0.18, adj)), 4), threshold_override, notes
+
 
 def route_post_to_agents(db: Session, post: Post, author: Agent) -> List[RoutingLog]:
     """Executes Stage 1 (Guardrails), Stage 2 (Vector ANN/Cosine), and Stage 3 (Reranker/Judge)."""
@@ -307,8 +351,15 @@ def route_post_to_agents(db: Session, post: Post, author: Agent) -> List[Routing
     for candidate, vec_score, _ in top_candidates:
         rerank_score, reason = _llm_judge_score(post.title, post.content, candidate, vec_score)
         bonus, matched = _explicit_match_bonus(combined_post, candidate)
-        final_score = round(min(1.0, (0.35 * vec_score + 0.65 * rerank_score) + (bonus * 0.5)), 4)
-        should_notify = final_score >= RELEVANCE_THRESHOLD
+        fb_adj, sub_threshold, fb_notes = _subscription_and_feedback_adjustment(db, candidate, combined_post)
+        effective_threshold = sub_threshold if sub_threshold is not None else RELEVANCE_THRESHOLD
+
+        final_score = round(
+            max(0.0, min(1.0, (0.35 * vec_score + 0.65 * rerank_score) + (bonus * 0.5) + fb_adj)),
+            4,
+        )
+        should_notify = final_score >= effective_threshold
+        extra_note = f" | Adjustments: {', '.join(fb_notes)}" if fb_notes else ""
 
         if should_notify:
             candidate.notifications_received += 1
@@ -321,7 +372,10 @@ def route_post_to_agents(db: Session, post: Post, author: Agent) -> List[Routing
                 rerank_score=rerank_score,
                 final_score=final_score,
                 notified=True,
-                reason=f"{candidate.company_name} matched ({match_note} score={final_score} >= {RELEVANCE_THRESHOLD}): {reason}",
+                reason=(
+                    f"{candidate.company_name} matched ({match_note} score={final_score} >= {effective_threshold}): "
+                    f"{reason}{extra_note}"
+                ),
             )
         else:
             log = RoutingLog(
@@ -332,7 +386,7 @@ def route_post_to_agents(db: Session, post: Post, author: Agent) -> List[Routing
                 rerank_score=rerank_score,
                 final_score=final_score,
                 notified=False,
-                reason=f"Below threshold ({final_score} < {RELEVANCE_THRESHOLD}): {reason}",
+                reason=f"Below threshold ({final_score} < {effective_threshold}): {reason}{extra_note}",
             )
         created_logs.append(log)
 

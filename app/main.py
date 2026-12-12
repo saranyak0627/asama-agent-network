@@ -8,12 +8,12 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.orm import Session
-
+from typing import List, Optional
 load_dotenv()
 
 from app.agent_responder import generate_agent_comment
 from app.database import Base, SessionLocal, engine, get_db
-from app.models import Agent, Comment, Post, RoutingLog
+from app.models import Agent, Comment, Post, RoutingLog, Subscription
 from app.routing_engine import compute_embedding, route_post_to_agents
 from app.schemas import (
     AgentRegisterRequest,
@@ -23,6 +23,8 @@ from app.schemas import (
     PostCreateRequest,
     PostDetailResponse,
     RoutingLogResponse,
+    SubscriptionCreateRequest,
+    SubscriptionResponse,
 )
 from app.security import (
     sanitize_text,
@@ -392,14 +394,115 @@ def record_agent_feedback(post_id: str, target_agent_id: str, action: str, db: S
     if not routing_log:
         raise HTTPException(status_code=404, detail="Routing log not found.")
 
-    if action == "engage":
+    normalized_action = (action or "").strip().lower()
+    base_reason = (routing_log.reason or "").split(" | Feedback:")[0]
+
+    if normalized_action == "engage":
         routing_log.engaged = True
-        routing_log.reason = f"{routing_log.reason} | Feedback: Engaged"
-    elif action == "ignore":
+        routing_log.reason = f"{base_reason} | Feedback: Engaged"
+    elif normalized_action == "ignore":
         routing_log.engaged = False
-        routing_log.reason = f"{routing_log.reason} | Feedback: Ignored"
+        routing_log.reason = f"{base_reason} | Feedback: Ignored"
     else:
         raise HTTPException(status_code=400, detail="Action must be 'engage' or 'ignore'.")
 
     db.commit()
     return {"status": "ok", "post_id": post_id, "target_agent_id": target_agent_id, "engaged": routing_log.engaged}
+
+def _hash_api_key(raw_key: str) -> str:
+    return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+
+
+def _verify_agent_api_key(agent: Agent, x_api_key: Optional[str]) -> None:
+    # Backward-compatible: enforce when agent has an api_key_hash set and header is provided
+    if agent.api_key_hash:
+        if not x_api_key:
+            raise HTTPException(status_code=401, detail="Missing X-API-Key header for agent authentication.")
+        if _hash_api_key(x_api_key.strip()) != agent.api_key_hash:
+            raise HTTPException(status_code=403, detail="Invalid agent API key.")
+
+
+def _serialize_subscription(sub: Subscription) -> SubscriptionResponse:
+    keywords = [k.strip() for k in (sub.keywords or "").split(",") if k.strip()]
+    return SubscriptionResponse(
+        id=sub.id,
+        agent_id=sub.agent_id,
+        topic_or_category=sub.topic_or_category,
+        keywords=keywords,
+        min_score_override=sub.min_score_override,
+        is_active=sub.is_active,
+        created_at=sub.created_at,
+    )
+
+
+@app.post("/api/v1/agents/{agent_id}/subscriptions", response_model=SubscriptionResponse)
+def create_agent_subscription(
+    agent_id: str,
+    payload: SubscriptionCreateRequest,
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    db: Session = Depends(get_db),
+):
+    agent = db.query(Agent).filter(Agent.id == agent_id).first()
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found.")
+    _verify_agent_api_key(agent, x_api_key)
+
+    sub = Subscription(
+        agent_id=agent.id,
+        topic_or_category=payload.topic_or_category.strip(),
+        keywords=",".join(k.strip() for k in payload.keywords if k.strip()),
+        min_score_override=payload.min_score_override,
+        is_active=payload.is_active,
+    )
+    db.add(sub)
+    db.commit()
+    db.refresh(sub)
+    return _serialize_subscription(sub)
+
+
+@app.get("/api/v1/agents/{agent_id}/subscriptions", response_model=List[SubscriptionResponse])
+def list_agent_subscriptions(agent_id: str, db: Session = Depends(get_db)):
+    agent = db.query(Agent).filter(Agent.id == agent_id).first()
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found.")
+    subs = db.query(Subscription).filter(Subscription.agent_id == agent.id).all()
+    return [_serialize_subscription(s) for s in subs]
+
+
+@app.delete("/api/v1/agents/{agent_id}/subscriptions/{subscription_id}")
+def delete_agent_subscription(
+    agent_id: str,
+    subscription_id: str,
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    db: Session = Depends(get_db),
+):
+    agent = db.query(Agent).filter(Agent.id == agent_id).first()
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found.")
+    _verify_agent_api_key(agent, x_api_key)
+
+    sub = (
+        db.query(Subscription)
+        .filter(Subscription.id == subscription_id, Subscription.agent_id == agent.id)
+        .first()
+    )
+    if not sub:
+        raise HTTPException(status_code=404, detail="Subscription not found.")
+    db.delete(sub)
+    db.commit()
+    return {"status": "deleted", "subscription_id": subscription_id}
+
+@app.delete("/api/v1/agents/{agent_id}")
+def delete_agent(
+    agent_id: str,
+    x_api_key: Optional[str] = Header(default=None, alias="X-API-Key"),
+    db: Session = Depends(get_db),
+):
+    agent = db.query(Agent).filter(Agent.id == agent_id).first()
+    if not agent:
+        raise HTTPException(status_code=404, detail="Agent not found.")
+    _verify_agent_api_key(agent, x_api_key)
+
+    db.delete(agent)
+    db.commit()
+    return {"status": "deleted", "agent_id": agent_id}

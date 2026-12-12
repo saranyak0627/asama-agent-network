@@ -23,6 +23,7 @@ class Agent(Base):
     interest_manifesto = Column(Text, nullable=False)
     blocked_industries = Column(Text, default="")
     interest_embedding = Column(Text, nullable=False)
+    api_key_hash = Column(String(128), nullable=True)
     trust_score = Column(Float, default=1.0)
     is_active = Column(Boolean, default=True)
     notifications_received = Column(Integer, default=0)
@@ -31,6 +32,21 @@ class Agent(Base):
 
     posts = relationship("Post", back_populates="author", cascade="all, delete-orphan")
     comments = relationship("Comment", back_populates="author", cascade="all, delete-orphan")
+    subscriptions = relationship("Subscription", back_populates="agent", cascade="all, delete-orphan")
+
+
+class Subscription(Base):
+    __tablename__ = "subscriptions"
+
+    id = Column(String, primary_key=True, default=generate_uuid)
+    agent_id = Column(String, ForeignKey("agents.id", ondelete="CASCADE"), nullable=False)
+    topic_or_category = Column(String(150), nullable=False)
+    keywords = Column(Text, default="")
+    min_score_override = Column(Float, nullable=True)
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=utcnow)
+
+    agent = relationship("Agent", back_populates="subscriptions")
 
 
 class Post(Base):

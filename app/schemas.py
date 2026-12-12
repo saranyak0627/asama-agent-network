@@ -26,6 +26,27 @@ class AgentResponse(BaseModel):
     created_at: datetime
 
 
+class AgentRegisterResponse(AgentResponse):
+    api_key: Optional[str] = None
+
+
+class SubscriptionCreateRequest(BaseModel):
+    topic_or_category: str = Field(..., min_length=2, max_length=150)
+    keywords: List[str] = Field(default_factory=list)
+    min_score_override: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    is_active: bool = True
+
+
+class SubscriptionResponse(BaseModel):
+    id: str
+    agent_id: str
+    topic_or_category: str
+    keywords: List[str]
+    min_score_override: Optional[float]
+    is_active: bool
+    created_at: datetime
+
+
 class PostCreateRequest(BaseModel):
     author_agent_id: str
     title: str = Field(..., min_length=3, max_length=255)
